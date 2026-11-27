@@ -17,6 +17,7 @@ from .schemas import (
     SubmissionIn,
 )
 from .seed import seed_demo_if_empty
+from .trial_api import extra_router, student_router, teacher_router
 
 TAGS_METADATA = [
     {"name": "0-系统", "description": "健康检查与入口"},
@@ -24,6 +25,8 @@ TAGS_METADATA = [
     {"name": "2-老师-补题版本", "description": "同一题位反复换题、版本、留档查询"},
     {"name": "3-学生-领题交答", "description": "领题号、打乱选项、按当次顺序判分"},
     {"name": "4-学生-查分", "description": "保留其余题原分，补题按现版计分，待补 / 计零"},
+    {"name": "5-老师-首位末位对照", "description": "1~30 对学号配对，正确项首位/末位两份试卷，截止后出差值区间"},
+    {"name": "6-学生-对照试排版", "description": "名单内学生领取固定顺序试卷，重领/重启顺序不变"},
 ]
 
 
@@ -41,20 +44,21 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(
-    title="随堂测错题补答 API",
+    title="随堂测错题补答 API（含首位/末位对照试排版）",
     description=(
         "随堂测一道单选题有误，全班只补这一题。\n\n"
-        "- 老师录入**逐题原分**（学生每题原始得分 + 题面满分），SQLite 持久化原分 / 补题版本 / 领题 / 作答\n"
-        "- 同一**题位**可反复换题，每次生成新版本，**题分、截止时间**每版单设\n"
-        "- 每次**领题**独立打乱选项并返回唯一**领题号**，当次顺序落库，按当次顺序判分，重启不变\n"
-        "- 每人每版只记录**截止前首份有效答案**（数据库唯一约束兜底）\n"
-        "- 新版生效后旧版提交返回 `409 VERSION_SUPERSEDED`，已收旧答完整留档\n"
-        "- 换题只需插入一行版本，**写入量与学生人数无关**\n"
-        "- 查分保留其余题原分，补题按当前版本计分；截止前未答显示“待补”，超时计零\n\n"
-        "演示流程：`GET /health` → `POST /api/makeup/claims`（S001）→ "
-        "`POST /api/makeup/submissions` → `GET /api/students/S001/score`。"
+        "**基础补答**：老师录入逐题原分 → 同一题位反复发新版本 → 学生领题（普通版每次重新"
+        "打乱、顺序落库）→ 凭领题号按当次顺序判分 → 查分/留档/截止计零。\n\n"
+        "**首位 vs 末位对照试排版（新）**：`POST /api/teacher/position-trials` 提交 "
+        "1~30 对学号 → 每对独立打乱干扰项，生成“正确项在首位”与“交换首末后正确项在末位”"
+        "两份试卷并随机分给两人 → 顺序与稳定领题号落库，**重领/重启不变**，且**只向名单内"
+        "发放** → 截止后 `GET /api/teacher/position-trials/{id}/results` 公布两组的名单人数/"
+        "已答/答对，以及以名单人数为分母、缺答可对可错的“首位组−末位组”正确率**差值区间 "
+        "[min, max]**；换题后仍可按旧 `version_id` 查旧版结果。\n\n"
+        "Docker 演示数据含 `PT-DEMO-LIVE`（进行中，可演示重领/缺答）与 `PT-DEMO-DONE`"
+        "（已截止，立即可查区间 [-0.5, 0]）。完整演示见 README。"
     ),
-    version="1.0.0",
+    version="1.1.0",
     openapi_tags=TAGS_METADATA,
     lifespan=lifespan,
 )
@@ -190,7 +194,7 @@ def claim_detail(claim_no: str, conn: Conn = Depends(get_conn)) -> dict:
 @app.post(
     "/api/makeup/claims",
     tags=["3-学生-领题交答"],
-    summary="领题：服务重新打乱选项，返回领题号与本次字母顺序",
+    summary="领题：普通版重新打乱；配对试排版名单内永远返回同一固定顺序（每次新发领题号），名单外 403",
     status_code=201,
 )
 def create_claim(payload: ClaimIn, conn: Conn = Depends(get_conn)) -> dict:
@@ -242,3 +246,48 @@ def teacher_scores(
     slot: int | None = None, conn: Conn = Depends(get_conn)
 ) -> dict:
     return service.class_scores(conn, slot)
+
+
+# --------------------------------------------------------------------------- #
+# 首位 / 末位配对对照试排版
+# --------------------------------------------------------------------------- #
+app.include_router(extra_router)
+
+# 主路径（出现在 /docs）
+app.include_router(
+    teacher_router,
+    prefix="/api/teacher/position-trials",
+    tags=["5-老师-首位末位对照"],
+)
+app.include_router(
+    student_router,
+    prefix="/api/position-trials",
+    tags=["6-学生-对照试排版"],
+)
+
+# 常见命名别名（功能完全一致；为保持 /docs 整洁默认隐藏，README 中列出）
+for alias_prefix in (
+    "/api/teacher/position-experiments",
+    "/api/teacher/position-experiment",
+    "/api/teacher/position-trial",
+    "/api/teacher/ab-trials",
+    "/api/teacher/ab-test",
+    "/api/teacher/ab-tests",
+    "/api/teacher/pair-trials",
+    "/api/teacher/paired-trials",
+    "/api/teacher/option-position-trials",
+    "/api/teacher/trials",
+    "/api/teacher/experiments",
+    "/api/trials",
+):
+    app.include_router(
+        teacher_router, prefix=alias_prefix, include_in_schema=False
+    )
+for alias_prefix in (
+    "/api/trials",
+    "/api/position-experiments",
+    "/api/ab-trials",
+):
+    app.include_router(
+        student_router, prefix=alias_prefix, include_in_schema=False
+    )

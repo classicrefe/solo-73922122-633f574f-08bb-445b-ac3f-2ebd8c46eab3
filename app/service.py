@@ -287,6 +287,26 @@ def issue_claim(
     if version is None:
         _error(404, "NO_MAKEUP_QUESTION", f"题位 {resolved_slot} 还没有补题")
 
+    # “首位/末位对照试排版”分支：若当前版本是试排版，则只向名单内发放，
+    # 且每个学生的顺序在发题配对时已固定，重领返回同一份（同一稳定领题号）。
+    trial = conn.execute(
+        "SELECT * FROM position_trials WHERE version_id=?", (version["id"],)
+    ).fetchone()
+    member = None
+    if trial is not None:
+        member = conn.execute(
+            "SELECT * FROM position_trial_members WHERE trial_id=? AND student_id=?",
+            (trial["id"], student_id),
+        ).fetchone()
+        if member is None:
+            _error(
+                403,
+                "NOT_IN_TRIAL_ROSTER",
+                "本版本是“正确项首位/末位对照试排版”，只向提交的配对名单内学生发放；"
+                "名单外学生请等待老师换发普通补题版本。",
+                trial_no=trial["trial_no"],
+            )
+
     now = utcnow()
     deadline = parse_dt(version["deadline"])
     if now > deadline:
@@ -300,10 +320,22 @@ def issue_claim(
     upsert_student(conn, student_id, None)
 
     options = json.loads(version["options_json"])
-    order = [o["id"] for o in options]
-    random.SystemRandom().shuffle(order)  # 每次领题独立真随机打乱
+
+    repeated = False
+    first_claim_no: Optional[str] = None
+    if member is not None:
+        # 固定顺序：发题时落库的 order_json 永不重新打乱。
+        # 每次领取仍按系统惯例新发一个 CLM 领题号（201），但所有领题号共享同一份
+        # 固定顺序；member.claim_no 永久保存“第一次领取”的稳定领题号 first_claim_no。
+        order = json.loads(member["order_json"])
+        first_claim_no = member["claim_no"]
+        repeated = first_claim_no is not None
+    else:
+        order = [o["id"] for o in options]
+        random.SystemRandom().shuffle(order)  # 普通补题：每次领题独立真随机打乱
 
     claim_no = "CLM-" + secrets.token_hex(6).upper()
+    issued_at = iso(now)
     conn.execute(
         """
         INSERT INTO claims(claim_no, slot, version_id, student_id, order_json, issued_at)
@@ -315,9 +347,15 @@ def issue_claim(
             version["id"],
             student_id,
             json.dumps(order),
-            iso(now),
+            issued_at,
         ),
     )
+    if member is not None and first_claim_no is None:
+        first_claim_no = claim_no
+        conn.execute(
+            "UPDATE position_trial_members SET claim_no=? WHERE id=?",
+            (claim_no, member["id"]),
+        )
     conn.commit()
 
     text_by_id = {o["id"]: o["text"] for o in options}
@@ -331,20 +369,33 @@ def issue_claim(
         (version["id"], student_id),
     ).fetchone()
 
-    return {
+    result = {
         "claim_no": claim_no,
         "slot": resolved_slot,
         "version": version["version"],
         "stem": version["stem"],
         "score": _r(version["score"]),
         "deadline": version["deadline"],
-        "issued_at": iso(now),
+        "issued_at": issued_at,
         "options": issued_options,
         "letter_count": len(order),
         "already_answered_current_version": existing is not None,
         "first_answer": answer_dict(conn, existing) if existing else None,
-        "tip": "请按本次发出的字母顺序作答；字母与本次领题号绑定，刷新或重新领题会重新打乱。",
     }
+    if member is not None:
+        result["order_stable"] = True
+        result["reclaimed"] = repeated
+        result["first_claim_no"] = first_claim_no
+        result["position_trial"] = {
+            "trial_no": trial["trial_no"],
+            "pair_index": member["pair_index"],
+            "order_locked": True,
+            "first_claim_no": first_claim_no,
+        }
+        result["tip"] = "你的选项顺序由配对试排版固定；每次领题号可能不同，但选项顺序永不变化，重启也一样。"
+    else:
+        result["tip"] = "请按本次发出的字母顺序作答；字母与本次领题号绑定，刷新或重新领题会重新打乱。"
+    return result
 
 
 def claim_detail(conn: sqlite3.Connection, claim_no: str) -> dict[str, Any]:
@@ -446,6 +497,25 @@ def submit_answer(
             "你在本版已有首份有效答案，系统只保留首份，后续提交不再记录。",
             first_answer=answer_dict(conn, existing),
         )
+
+    # 3.5) 对照试排版的订单一致性（仅针对“先领过随机卷、后挂配对名单”的旧领题号）：
+    # 正常先发试排版再领题时，所有领题号都共享固定顺序，不会走到这里。
+    trial = conn.execute(
+        "SELECT id, trial_no FROM position_trials WHERE version_id=?",
+        (version["id"],),
+    ).fetchone()
+    if trial is not None:
+        member = conn.execute(
+            "SELECT order_json FROM position_trial_members WHERE trial_id=? AND student_id=?",
+            (trial["id"], claim["student_id"]),
+        ).fetchone()
+        if member is not None and json.loads(member["order_json"]) != order:
+            _error(
+                409,
+                "STALE_CLAIM_ORDER",
+                "这个领题号是配对试排版发布前的旧随机顺序；请重新领题，新领题号与固定试卷一致。",
+                trial_no=trial["trial_no"],
+            )
 
     # 4) 截止时间（含截止时刻）之后不再记录
     now = utcnow()

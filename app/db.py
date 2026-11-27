@@ -83,6 +83,45 @@ CREATE TABLE IF NOT EXISTS answers (
 );
 CREATE INDEX IF NOT EXISTS idx_answers_student ON answers(student_id, slot);
 CREATE INDEX IF NOT EXISTS idx_answers_version ON answers(version_id);
+
+-- “正确项首位 vs 末位”配对对照试排版：一次发题（1~30 对）一行。
+-- 试排版绑定某个补题版本；deadline 默认取版本截止时间，是结果公布的闸门。
+CREATE TABLE IF NOT EXISTS position_trials (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    trial_no          TEXT NOT NULL UNIQUE,      -- PT-XXXXXXXX，对外编号
+    title             TEXT,
+    slot              INTEGER NOT NULL,
+    version_id        INTEGER NOT NULL REFERENCES makeup_versions(id),
+    deadline          TEXT NOT NULL,
+    pair_count        INTEGER NOT NULL,
+    random_seed       TEXT,                       -- 仅复现/审计用；正常发题为 NULL（系统真随机）
+    score_basis_slot  INTEGER,                    -- 配对时参考的“原分”题位
+    note              TEXT,
+    created_at        TEXT NOT NULL,
+    UNIQUE (version_id)                          -- 一个补题版本至多一份对照试排版
+);
+
+-- 试排版名单：每个学生恰好属于一对、拿固定一份（first=正确项首位 / last=末位）。
+-- order_json 在发题时一次性落库，重领 / 重启都返回同一顺序；claim_no 为首领后固定的领题号。
+CREATE TABLE IF NOT EXISTS position_trial_members (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    trial_id           INTEGER NOT NULL REFERENCES position_trials(id),
+    pair_index         INTEGER NOT NULL,
+    student_id         TEXT NOT NULL,
+    partner_id         TEXT NOT NULL,
+    group_code         TEXT NOT NULL CHECK (group_code IN ('first', 'last')),
+    order_json         TEXT NOT NULL,
+    correct_option_id  INTEGER NOT NULL,
+    original_score     REAL,
+    partner_score      REAL,
+    score_gap          REAL,
+    claim_no           TEXT UNIQUE REFERENCES claims(claim_no),
+    created_at         TEXT NOT NULL,
+    UNIQUE (trial_id, student_id)
+);
+CREATE INDEX IF NOT EXISTS idx_ptm_student ON position_trial_members(student_id);
+CREATE INDEX IF NOT EXISTS idx_ptm_trial ON position_trial_members(trial_id);
+CREATE INDEX IF NOT EXISTS idx_ptm_version_student ON position_trial_members(trial_id, student_id);
 """
 
 
@@ -121,8 +160,13 @@ def init_db(db_path: Path | str | None = None) -> None:
 
 
 def get_conn() -> Iterator[sqlite3.Connection]:
-    """FastAPI 依赖：每请求一个连接。"""
-    conn = sqlite3.connect(str(DB_PATH), timeout=15)
+    """FastAPI 依赖：每请求一个连接。
+
+    ``check_same_thread=False`` 是必要的：新版 FastAPI/anyio 可能在不同的
+    线程池 worker 中分别执行 yield 依赖的建立、端点与清理；连接始终只属于
+    这一个请求、不会被并发共用，因此关闭同线程检查是安全的。
+    """
+    conn = sqlite3.connect(str(DB_PATH), timeout=15, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys=ON")
     conn.execute("PRAGMA busy_timeout=15000")
